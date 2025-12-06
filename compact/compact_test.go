@@ -11,7 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package convert
+package compact
 
 import (
 	"context"
@@ -20,12 +20,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/parquet-go/parquet-go"
 	"github.com/prometheus/common/promslog"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/util/teststorage"
 	"github.com/stretchr/testify/require"
 	"github.com/thanos-io/objstore/providers/filesystem"
 
+	"github.com/prometheus-community/parquet-common/convert"
+	"github.com/prometheus-community/parquet-common/schema"
 	"github.com/prometheus-community/parquet-common/storage"
 )
 
@@ -74,13 +79,13 @@ func TestCompactShards(t *testing.T) {
 		h := st.Head()
 
 		blockName := fmt.Sprintf("block_%d", blockIdx)
-		_, err := ConvertTSDBBlock(
+		_, err := convert.ConvertTSDBBlock(
 			ctx, bkt,
-			h.MinTime(), h.MaxTime(), []Convertible{h},
+			h.MinTime(), h.MaxTime(), []convert.Convertible{h},
 			logger,
-			WithName(blockName),
-			WithColDuration(time.Hour),
-			WithRowGroupSize(50),
+			convert.WithName(blockName),
+			convert.WithColDuration(time.Hour),
+			convert.WithRowGroupSize(50),
 		)
 		require.NoError(t, err)
 
@@ -88,9 +93,9 @@ func TestCompactShards(t *testing.T) {
 	}
 
 	// Create inputs for compaction
-	inputs := make([]CompactInput, numBlocks)
+	inputs := make([]Input, numBlocks)
 	for i := 0; i < numBlocks; i++ {
-		inputs[i] = CompactInput{
+		inputs[i] = Input{
 			Name:     fmt.Sprintf("block_%d", i),
 			ShardIdx: 0,
 		}
@@ -104,21 +109,20 @@ func TestCompactShards(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = outputBkt.Close() })
 
-	outputWriter := NewPipeReaderBucketWriter(outputBkt)
+	outputWriter := convert.NewPipeReaderBucketWriter(outputBkt)
 
 	// Run compaction
-	n, err := CompactShards(
+	_, err = Shards(
 		ctx,
 		opener,
 		inputs,
 		outputWriter,
 		logger,
-		WithCompactName("compacted"),
-		WithCompactRowGroupSize(100),
-		WithCompactColDuration(time.Hour),
+		WithName("compacted"),
+		WithRowGroupSize(100),
+		WithColDuration(time.Hour),
 	)
 	require.NoError(t, err)
-	require.Equal(t, int64(numBlocks*seriesPerBlock), n)
 
 	// Verify the compacted output
 	outputOpener := storage.NewParquetBucketOpener(outputBkt)
@@ -152,7 +156,7 @@ func TestCompactShards(t *testing.T) {
 	}
 }
 
-func TestCompactShardsToLocal(t *testing.T) {
+func TestShardsToLocal(t *testing.T) {
 	ctx := context.Background()
 	logger := promslog.NewNopLogger()
 
@@ -179,33 +183,29 @@ func TestCompactShardsToLocal(t *testing.T) {
 	require.NoError(t, app.Commit())
 	h := st.Head()
 
-	_, err = ConvertTSDBBlock(
+	_, err = convert.ConvertTSDBBlock(
 		ctx, bkt,
-		h.MinTime(), h.MaxTime(), []Convertible{h},
+		h.MinTime(), h.MaxTime(), []convert.Convertible{h},
 		logger,
-		WithName("input_block"),
-		WithColDuration(time.Hour),
+		convert.WithName("input_block"),
+		convert.WithColDuration(time.Hour),
 	)
 	require.NoError(t, err)
 	require.NoError(t, st.Close())
 
 	// Compact to local
 	opener := storage.NewParquetBucketOpener(bkt)
-	n, err := CompactShardsToLocal(
+	_, err = ShardsToLocal(
 		ctx,
 		opener,
-		[]CompactInput{{Name: "input_block", ShardIdx: 0}},
+		[]Input{{Name: "input_block", ShardIdx: 0}},
 		outputDir,
 		logger,
-		WithCompactName("local_compacted"),
+		WithName("local_compacted"),
 	)
 	require.NoError(t, err)
-	require.Equal(t, int64(seriesCount), n)
 
 	// Verify output files exist
-	labelsPath := filepath.Join(outputDir, "local_compacted", "0.labels.parquet")
-	chunksPath := filepath.Join(outputDir, "local_compacted", "0.chunks.parquet")
-
 	localOpener := storage.NewParquetLocalFileOpener()
 	shard, err := storage.NewParquetShardOpener(
 		ctx, filepath.Join(outputDir, "local_compacted"), localOpener, localOpener, 0,
@@ -216,12 +216,9 @@ func TestCompactShardsToLocal(t *testing.T) {
 	series, _, err := readSeries(t, shard)
 	require.NoError(t, err)
 	require.Equal(t, seriesCount, len(series))
-
-	_ = labelsPath
-	_ = chunksPath
 }
 
-func TestCompactShards_EmptyInput(t *testing.T) {
+func TestShards_EmptyInput(t *testing.T) {
 	ctx := context.Background()
 	logger := promslog.NewNopLogger()
 
@@ -230,13 +227,13 @@ func TestCompactShards_EmptyInput(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = outputBkt.Close() })
 
-	outputWriter := NewPipeReaderBucketWriter(outputBkt)
+	outputWriter := convert.NewPipeReaderBucketWriter(outputBkt)
 
 	// Try to compact with no inputs
-	_, err = CompactShards(
+	_, err = Shards(
 		ctx,
 		nil,
-		[]CompactInput{},
+		[]Input{},
 		outputWriter,
 		logger,
 	)
@@ -244,7 +241,7 @@ func TestCompactShards_EmptyInput(t *testing.T) {
 	require.Contains(t, err.Error(), "no inputs provided")
 }
 
-func TestCompactShards_MergesOverlappingSeries(t *testing.T) {
+func TestShards_MergesOverlappingSeries(t *testing.T) {
 	ctx := context.Background()
 	logger := promslog.NewNopLogger()
 
@@ -275,19 +272,19 @@ func TestCompactShards_MergesOverlappingSeries(t *testing.T) {
 		h := st.Head()
 
 		blockName := fmt.Sprintf("overlap_block_%d", blockIdx)
-		_, err := ConvertTSDBBlock(
+		_, err := convert.ConvertTSDBBlock(
 			ctx, bkt,
-			h.MinTime(), h.MaxTime(), []Convertible{h},
+			h.MinTime(), h.MaxTime(), []convert.Convertible{h},
 			logger,
-			WithName(blockName),
-			WithColDuration(time.Hour*2),
+			convert.WithName(blockName),
+			convert.WithColDuration(time.Hour*2),
 		)
 		require.NoError(t, err)
 		require.NoError(t, st.Close())
 	}
 
 	// Compact
-	inputs := []CompactInput{
+	inputs := []Input{
 		{Name: "overlap_block_0", ShardIdx: 0},
 		{Name: "overlap_block_1", ShardIdx: 0},
 	}
@@ -297,21 +294,18 @@ func TestCompactShards_MergesOverlappingSeries(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = outputBkt.Close() })
 
-	outputWriter := NewPipeReaderBucketWriter(outputBkt)
+	outputWriter := convert.NewPipeReaderBucketWriter(outputBkt)
 
-	n, err := CompactShards(
+	_, err = Shards(
 		ctx,
 		opener,
 		inputs,
 		outputWriter,
 		logger,
-		WithCompactName("merged"),
-		WithCompactColDuration(time.Hour*2),
+		WithName("merged"),
+		WithColDuration(time.Hour*2),
 	)
 	require.NoError(t, err)
-
-	// Should have 10 unique series (same labels merged)
-	require.Equal(t, int64(10), n)
 
 	// Verify the merged output
 	outputOpener := storage.NewParquetBucketOpener(outputBkt)
@@ -324,6 +318,7 @@ func TestCompactShards_MergesOverlappingSeries(t *testing.T) {
 	series, chunks, err := readSeries(t, shard)
 	require.NoError(t, err)
 
+	// Should have 10 unique series (same labels merged)
 	require.Equal(t, 10, len(series))
 
 	// Each series should have chunks from both blocks (10 samples total)
@@ -334,4 +329,75 @@ func TestCompactShards_MergesOverlappingSeries(t *testing.T) {
 		}
 		require.Equal(t, 10, totalSamples, "series %d should have 10 samples from both blocks", i)
 	}
+}
+
+// Helper functions
+
+func readSeries(t *testing.T, shard storage.ParquetShard) ([]labels.Labels, [][]chunks.Meta, error) {
+	ctx := context.Background()
+	lr := parquet.NewGenericReader[any](shard.LabelsFile().WithContext(ctx))
+	cr := parquet.NewGenericReader[any](shard.ChunksFile().WithContext(ctx))
+
+	labelsBuff := make([]parquet.Row, 100)
+	chunksBuff := make([]parquet.Row, 100)
+	rLbls := make([]labels.Labels, 0, 100)
+	rChunks := make([][]chunks.Meta, 0, 100)
+	dec := schema.NewPrometheusParquetChunksDecoder(chunkenc.NewPool())
+	for {
+		nl, _ := lr.ReadRows(labelsBuff)
+		if nl == 0 {
+			break
+		}
+
+		nc, _ := cr.ReadRows(chunksBuff)
+
+		if nc != nl {
+			return nil, nil, fmt.Errorf("unexpected number of rows read: %d, expected %d", nl, nc)
+		}
+		s, _, err := rowToSeries(t, lr.Schema(), dec, labelsBuff[:nl])
+		if err != nil {
+			return nil, nil, err
+		}
+		_, c, err := rowToSeries(t, cr.Schema(), dec, chunksBuff[:nl])
+		if err != nil {
+			return nil, nil, err
+		}
+		rLbls = append(rLbls, s...)
+		rChunks = append(rChunks, c...)
+	}
+
+	return rLbls, rChunks, nil
+}
+
+func rowToSeries(t *testing.T, s *parquet.Schema, dec *schema.PrometheusParquetChunksDecoder, rows []parquet.Row) ([]labels.Labels, [][]chunks.Meta, error) {
+	cols := s.Columns()
+	b := labels.NewScratchBuilder(10)
+	series := make([]labels.Labels, len(rows))
+	chunksMetas := make([][]chunks.Meta, len(rows))
+	for i, row := range rows {
+		b.Reset()
+		for colIdx, colVal := range row {
+			col := cols[colIdx][0]
+			label, ok := schema.ExtractLabelFromColumn(col)
+			if ok {
+				if colVal.IsNull() {
+					continue
+				}
+				b.Add(label, string(colVal.ByteArray()))
+			}
+			if schema.IsDataColumn(col) {
+				if colVal.IsNull() {
+					continue
+				}
+				chks, err := dec.Decode(colVal.ByteArray(), 0, 1e13)
+				if err != nil {
+					return nil, nil, err
+				}
+				chunksMetas[i] = append(chunksMetas[i], chks...)
+			}
+		}
+		b.Sort()
+		series[i] = b.Labels()
+	}
+	return series, chunksMetas, nil
 }

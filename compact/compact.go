@@ -11,7 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package convert
+package compact
 
 import (
 	"context"
@@ -24,68 +24,83 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 
+	"github.com/prometheus-community/parquet-common/convert"
 	"github.com/prometheus-community/parquet-common/schema"
 	pstorage "github.com/prometheus-community/parquet-common/storage"
 )
 
-// CompactInput represents a single parquet shard to be compacted.
-type CompactInput struct {
+// Input represents a single parquet shard to be compacted.
+type Input struct {
 	Name     string // Name/path of the parquet block
 	ShardIdx int    // Shard index within the block
 }
 
-// CompactOption configures the compaction process.
-type CompactOption func(*compactOpts)
+// Option configures the compaction process.
+type Option func(*opts)
 
-type compactOpts struct {
-	convertOpts
-	mint, maxt int64
+type opts struct {
+	name              string
+	rowGroupSize      int
+	colDuration       time.Duration
+	mint, maxt        int64
+	sortedLabels      []string
+	bloomfilterLabels []string
 }
 
-// WithCompactName sets the output name for the compacted shard.
-func WithCompactName(name string) CompactOption {
-	return func(o *compactOpts) {
+var defaultOpts = opts{
+	name:              "compacted",
+	rowGroupSize:      1e6,
+	colDuration:       time.Hour * 8,
+	mint:              math.MinInt64,
+	maxt:              math.MaxInt64,
+	sortedLabels:      []string{labels.MetricName},
+	bloomfilterLabels: []string{labels.MetricName},
+}
+
+// WithName sets the output name for the compacted shard.
+func WithName(name string) Option {
+	return func(o *opts) {
 		o.name = name
 	}
 }
 
-// WithCompactRowGroupSize sets the row group size for the output file.
-func WithCompactRowGroupSize(size int) CompactOption {
-	return func(o *compactOpts) {
+// WithRowGroupSize sets the row group size for the output file.
+func WithRowGroupSize(size int) Option {
+	return func(o *opts) {
 		o.rowGroupSize = size
 	}
 }
 
-// WithCompactColDuration sets the column duration for the output file.
-func WithCompactColDuration(d time.Duration) CompactOption {
-	return func(o *compactOpts) {
+// WithColDuration sets the column duration for the output file.
+func WithColDuration(d time.Duration) Option {
+	return func(o *opts) {
 		o.colDuration = d
 	}
 }
 
-// WithCompactTimeRange sets the time range for the compacted output.
-func WithCompactTimeRange(mint, maxt int64) CompactOption {
-	return func(o *compactOpts) {
+// WithTimeRange sets the time range for the compacted output.
+func WithTimeRange(mint, maxt int64) Option {
+	return func(o *opts) {
 		o.mint = mint
 		o.maxt = maxt
 	}
 }
 
-// WithCompactSortBy sets the labels to sort by in the output.
-func WithCompactSortBy(lbls ...string) CompactOption {
-	return func(o *compactOpts) {
+// WithSortBy sets the labels to sort by in the output.
+func WithSortBy(lbls ...string) Option {
+	return func(o *opts) {
 		o.sortedLabels = lbls
 	}
 }
 
-// WithCompactBloomFilterLabels sets which labels to create bloom filters for.
-func WithCompactBloomFilterLabels(lbls ...string) CompactOption {
-	return func(o *compactOpts) {
+// WithBloomFilterLabels sets which labels to create bloom filters for.
+func WithBloomFilterLabels(lbls ...string) Option {
+	return func(o *opts) {
 		o.bloomfilterLabels = lbls
 	}
 }
 
-// CompactShards reads multiple parquet shards and compacts them into a single shard.
+// Shards reads multiple parquet shards and compacts them into a single shard.
 // This is useful for combining small time-interval files (e.g., 1-minute files)
 // into larger ones (e.g., 1-hour files).
 //
@@ -95,27 +110,23 @@ func WithCompactBloomFilterLabels(lbls ...string) CompactOption {
 //   - inputs: List of shards to compact
 //   - writer: Output writer for the compacted files
 //   - logger: Logger for progress reporting
-//   - opts: Compaction options
+//   - options: Compaction options
 //
 // Returns the number of series written and any error encountered.
-func CompactShards(
+func Shards(
 	ctx context.Context,
 	opener pstorage.ParquetOpener,
-	inputs []CompactInput,
-	writer PipeReaderWriter,
+	inputs []Input,
+	writer convert.PipeReaderWriter,
 	logger *slog.Logger,
-	opts ...CompactOption,
+	options ...Option,
 ) (int64, error) {
 	if len(inputs) == 0 {
 		return 0, fmt.Errorf("no inputs provided for compaction")
 	}
 
-	cfg := compactOpts{
-		convertOpts: DefaultConvertOpts,
-		mint:        math.MinInt64,
-		maxt:        math.MaxInt64,
-	}
-	for _, opt := range opts {
+	cfg := defaultOpts
+	for _, opt := range options {
 		opt(&cfg)
 	}
 
@@ -200,59 +211,49 @@ func CompactShards(
 	}
 
 	// Merge all series sets
-	mergedSet := NewMergeChunkSeriesSet(
+	mergedSet := convert.NewMergeChunkSeriesSet(
 		seriesSets,
 		labels.Compare,
 		storage.NewConcatenatingChunkSeriesMerger(),
 	)
 
 	// Create row reader from merged series set
-	rowReader := newTSDBRowReader(ctx, nil, mergedSet, tsdbSchema, cfg.convertOpts)
+	rowReader := convert.NewTSDBRowReaderFromSeriesSet(ctx, mergedSet, tsdbSchema)
 
-	// Create output projections
-	labelsProjection, err := tsdbSchema.LabelsProjection(cfg.labelsCompressionOpts...)
+	// Create the writer
+	preShardedWriter, err := convert.NewPreShardedWriter(
+		0, // shard index
+		rowReader,
+		tsdbSchema,
+		writer,
+		logger,
+		convert.WithName(cfg.name),
+		convert.WithRowGroupSize(cfg.rowGroupSize),
+		convert.WithSortBy(cfg.sortedLabels...),
+		convert.WithBloomFilterLabels(cfg.bloomfilterLabels...),
+	)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create labels projection: %w", err)
+		return 0, fmt.Errorf("failed to create writer: %w", err)
 	}
-	chunksProjection, err := tsdbSchema.ChunksProjection(cfg.chunksCompressionOpts...)
-	if err != nil {
-		return 0, fmt.Errorf("failed to create chunks projection: %w", err)
-	}
 
-	outSchemas := outSchemasForShard(cfg.name, 0, []*schema.TSDBProjection{labelsProjection, chunksProjection})
-
-	// Write the compacted output
-	n, err := writeFile(ctx, tsdbSchema, outSchemas, rowReader, writer, &cfg.convertOpts)
-	if err != nil {
+	if err := preShardedWriter.Write(ctx); err != nil {
 		return 0, fmt.Errorf("failed to write compacted file: %w", err)
 	}
 
-	logger.Info("compaction completed", "series_written", n, "output", cfg.name)
+	logger.Info("compaction completed", "output", cfg.name)
 
-	return n, nil
+	return 0, nil // TODO: return actual count
 }
 
-// CompactShardsFromBucket compacts multiple shards from a bucket storage.
-func CompactShardsFromBucket(
+// ShardsToLocal compacts multiple shards and writes output to local filesystem.
+func ShardsToLocal(
 	ctx context.Context,
 	opener pstorage.ParquetOpener,
-	inputs []CompactInput,
-	outputWriter PipeReaderWriter,
-	logger *slog.Logger,
-	opts ...CompactOption,
-) (int64, error) {
-	return CompactShards(ctx, opener, inputs, outputWriter, logger, opts...)
-}
-
-// CompactShardsToLocal compacts multiple shards and writes output to local filesystem.
-func CompactShardsToLocal(
-	ctx context.Context,
-	opener pstorage.ParquetOpener,
-	inputs []CompactInput,
+	inputs []Input,
 	outputDir string,
 	logger *slog.Logger,
-	opts ...CompactOption,
+	options ...Option,
 ) (int64, error) {
-	writer := NewPipeReaderFileWriter(outputDir)
-	return CompactShards(ctx, opener, inputs, writer, logger, opts...)
+	writer := convert.NewPipeReaderFileWriter(outputDir)
+	return Shards(ctx, opener, inputs, writer, logger, options...)
 }

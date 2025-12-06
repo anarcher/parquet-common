@@ -45,6 +45,41 @@ type PreShardedWriter struct {
 	logger *slog.Logger
 }
 
+// NewPreShardedWriter creates a PreShardedWriter for writing a single shard.
+// This is useful for compaction scenarios where data needs to be written to a new shard.
+func NewPreShardedWriter(
+	shard int,
+	rowReader parquet.RowReader,
+	tsdbSchema *schema.TSDBSchema,
+	pipeReaderWriter PipeReaderWriter,
+	logger *slog.Logger,
+	opts ...ConvertOption,
+) (*PreShardedWriter, error) {
+	cfg := DefaultConvertOpts
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
+	labelsProjection, err := tsdbSchema.LabelsProjection(cfg.labelsCompressionOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create labels projection: %w", err)
+	}
+	chunksProjection, err := tsdbSchema.ChunksProjection(cfg.chunksCompressionOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create chunks projection: %w", err)
+	}
+
+	return &PreShardedWriter{
+		shard:                shard,
+		rr:                   rowReader,
+		schema:               tsdbSchema,
+		outSchemaProjections: []*schema.TSDBProjection{labelsProjection, chunksProjection},
+		pipeReaderWriter:     pipeReaderWriter,
+		opts:                 &cfg,
+		logger:               logger,
+	}, nil
+}
+
 func (c *PreShardedWriter) Write(ctx context.Context) error {
 	c.logger.Info("starting conversion for shard", "shard", c.shard)
 	if err := c.convertShard(ctx); err != nil {
