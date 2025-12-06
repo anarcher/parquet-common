@@ -50,6 +50,21 @@ func newTSDBRowReader(
 	}
 }
 
+// NewTSDBRowReaderFromSeriesSet creates a TSDBRowReader from a ChunkSeriesSet.
+// This is useful for compaction scenarios where data is read from existing Parquet files.
+func NewTSDBRowReaderFromSeriesSet(
+	ctx context.Context,
+	seriesSet storage.ChunkSeriesSet,
+	tsdbSchema *schema.TSDBSchema,
+	opts ...ConvertOption,
+) *TSDBRowReader {
+	cfg := DefaultConvertOpts
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	return newTSDBRowReader(ctx, nil, seriesSet, tsdbSchema, cfg)
+}
+
 func (rr *TSDBRowReader) Close() error {
 	err := &multierror.Error{}
 	for i := range rr.closers {
